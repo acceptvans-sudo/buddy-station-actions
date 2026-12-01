@@ -4,7 +4,7 @@
 Buddy 加油站 · GitHub Actions 云端任务
 =====================================
 
-单次运行内完成：**签到** + **派猫猫旅行**，并把结果推送到飞书。
+单次运行内完成：**签到** + **每日对话（活跃地图）** + **派猫猫旅行**，并把结果推送到飞书。
 
 设计要点
 --------
@@ -14,9 +14,11 @@ Buddy 加油站 · GitHub Actions 云端任务
    刷新失败时回落到直接注入的 `access_token`。
 3. **接口以实测为准**：所有路径/方法均经真实请求核对（见 docs/API-EVIDENCE.md），
    不使用任何未经实测的旧接口名。
-4. **失败隔离**：猫猫部分任何失败都不影响签到结论与整体退出码；
-   只要签到成功（签到成功 / 今日已签），整体即视为成功。
-5. **零明文泄露**：令牌只存在于内存与进程环境，任何输出、日志、推送内容
+4. **失败隔离**：对话、猫猫两部分任何失败都不影响签到结论与整体退出码；
+   只要签到成功（签到成功 / 今日已签），整体即视为成功，失败项在卡片中单独提示。
+5. **对话幂等**：先查成长计划活跃地图；当天 `score > 0` 即视为已记录，
+   不再重复发对话请求，避免每天 4 个 cron 窗口重复聊天。
+6. **零明文泄露**：令牌只存在于内存与进程环境，任何输出、日志、推送内容
    均不含令牌明文（仅可能输出脱敏指纹）。
 
 环境变量
@@ -29,12 +31,13 @@ Buddy 加油站 · GitHub Actions 云端任务
 
 退出码
 ------
-  0  签到成功（含「今日已签」幂等成功）；猫猫成功、部分失败、被跳过均不影响
+  0  签到成功（含「今日已签」幂等成功）；对话与猫猫成功、失败、跳过均不影响
   1  签到失败
   2  凭据缺失或令牌刷新失败（环境/配置问题，需人工介入）
 """
 
 import base64
+import datetime
 import hashlib
 import hmac
 import json
@@ -73,6 +76,20 @@ TRAVEL_CONFIG_PATH = "/activity/growth/buddy/travel/config"   # GET  可选地�
 TRAVEL_ENERGY_PATH = "/activity/growth/energy"               # GET  能量余额
 TRAVEL_CLAIM_PATH = "/activity/growth/buddy/travel/claim"     # POST 领取（写）
 TRAVEL_DEPART_PATH = "/activity/growth/buddy/travel/depart"   # POST 派出（写）
+
+# 成长计划域（与签到同域，但活跃地图接口【不带 /v2 前缀】）
+# heatmap.cells[].score > 0 即客户端「当天已打卡」；streak 返回连登天数与补登卡。
+GROWTH_BASE = "https://www.codebuddy.cn"
+HEATMAP_PATH = "/activity/growth/heatmap"                     # GET 活跃地图（只读）
+STREAK_PATH = "/activity/growth/streak"                       # GET 连续登录（只读）
+
+# 对话域：Copilot 核心 API。实测非流式请求被拒（code 11101），必须用 stream=true。
+# 一次最小成功对话即可让成长计划记录当天活跃；UA/版本头缺失会得到 12403。
+CHAT_URL = "https://copilot.tencent.com/v2/chat/completions"
+CHAT_MODEL = "auto"
+CHAT_UA = "WorkBuddy/5.11.3"
+CHAT_CLIENT_VERSION = "5.11.3"
+CHAT_TIMEOUT = 90
 
 HTTP_TIMEOUT = 20
 UA = "WorkBuddy-BuddyStation-Actions/1.0"
@@ -472,6 +489,170 @@ def fmt_duration(seconds):
 
 
 # ============================================================================
+# 每日对话（成长计划活跃地图）：先查当天是否已记录，未记录才发一次真实对话
+# 失败隔离：绝不抛出，任何异常都收敛到返回值里
+# ============================================================================
+
+def beijing_today():
+    """按活跃地图所用时区（Asia/Shanghai）取今天日期。
+
+    GitHub runner 是 UTC，直接用 date.today() 会在北京时间 00:00–08:00
+    判成前一天，导致重复聊天或漏聊。
+    """
+    tz = datetime.timezone(datetime.timedelta(hours=8))
+    return datetime.datetime.now(tz).strftime("%Y-%m-%d")
+
+
+def fetch_growth_heatmap(token):
+    """查成长计划活跃地图。返回 (ok, cells_or_error)。"""
+    status, body = http_json(GROWTH_BASE + HEATMAP_PATH, token, "GET")
+    if status == 200 and isinstance(body, dict) and body.get("code") == 0:
+        cells = (body.get("data") or {}).get("cells")
+        if isinstance(cells, list):
+            return True, cells
+    return False, {"http": status, "code": (body or {}).get("code"),
+                   "msg": (body or {}).get("msg")}
+
+
+def fetch_growth_streak(token):
+    """查连续登录/补登卡。失败返回 (False, error)。"""
+    status, body = http_json(GROWTH_BASE + STREAK_PATH, token, "GET")
+    if status == 200 and isinstance(body, dict) and body.get("code") == 0:
+        return True, body.get("data") or {}
+    return False, {"http": status, "code": (body or {}).get("code"),
+                   "msg": (body or {}).get("msg")}
+
+
+def heatmap_cell(cells, date):
+    """取指定日期的活跃格；不存在返回 None。"""
+    for c in cells or []:
+        if isinstance(c, dict) and c.get("date") == date:
+            return c
+    return None
+
+
+def chat_once(token):
+    """发送一次最小对话（SSE 流式），返回 (ok, detail)。
+
+    实测要点：
+      · stream=false 会被拒：code 11101 Non-stream chat request is not supported；
+      · 缺少 UA/版本头会被拒：code 12403 check ua ...；
+      · 使用默认模型 auto + max_tokens=16，一次请求只消耗极少 token，
+        只要收到带 choices 的有效 chunk 即视为一次成功对话。
+    """
+    payload = {
+        "model": CHAT_MODEL,
+        "messages": [{"role": "user", "content": "你好，请简短回复一句。"}],
+        "stream": True,
+        "max_tokens": 16,
+    }
+    req = urllib.request.Request(
+        CHAT_URL, data=json.dumps(payload).encode("utf-8"), method="POST")
+    req.add_header("Authorization", "Bearer %s" % token)
+    req.add_header("Content-Type", "application/json")
+    req.add_header("Accept", "text/event-stream")
+    req.add_header("User-Agent", CHAT_UA)
+    req.add_header("X-Client-Version", CHAT_CLIENT_VERSION)
+    req.add_header("X-Client-Platform", "workbuddy")
+    req.add_header("X-Domain", "copilot.tencent.com")
+
+    saw_chunk = False
+    lines = 0
+    try:
+        with urllib.request.urlopen(req, timeout=CHAT_TIMEOUT) as resp:
+            if resp.status != 200:
+                return False, "HTTP %s" % resp.status
+            for raw in resp:
+                lines += 1
+                if lines > 500:  # 防御异常长流
+                    break
+                line = raw.decode("utf-8", "replace").rstrip()
+                if not line or line.startswith(":"):  # 心跳行
+                    continue
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    obj = json.loads(data)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(obj, dict):
+                    if obj.get("code") not in (None, 0):
+                        return False, "code=%s msg=%s" % (
+                            obj.get("code"), obj.get("msg"))
+                    if obj.get("choices"):
+                        saw_chunk = True
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", "replace")[:500]
+        try:
+            obj = json.loads(raw)
+            return False, "HTTP %s code=%s msg=%s" % (
+                e.code, obj.get("code"), obj.get("msg"))
+        except Exception:
+            return False, "HTTP %s" % e.code
+    except Exception as e:
+        return False, "请求异常 %s" % str(e)[:150]
+
+    if saw_chunk:
+        return True, "对话完成（流式响应正常）"
+    return False, "未收到有效对话响应"
+
+
+def run_daily_chat(token):
+    """每日对话闭环：查活跃地图 → 未记录则聊一次 → 复查 → 附带连登信息。
+
+    返回 dict：available / ok / result / message / today / today_score ...
+    """
+    today = beijing_today()
+    result = {"available": False, "ok": False, "result": "failed",
+              "message": "未执行", "today": today}
+
+    ok, cells = fetch_growth_heatmap(token)
+    if not ok:
+        result["message"] = "活跃地图查询失败（HTTP %s code=%s msg=%s）" % (
+            cells.get("http"), cells.get("code"), cells.get("msg"))
+        return result
+
+    result["available"] = True
+    cell = heatmap_cell(cells, today)
+    result["today_score"] = cell.get("score") if cell else None
+
+    if cell and (cell.get("score") or 0) > 0:
+        result.update({"result": "skipped", "ok": True,
+                       "message": "今日已有对话记录（score=%s），跳过重复对话"
+                                  % cell.get("score")})
+    else:
+        cok, detail = chat_once(token)
+        if cok:
+            result.update({"result": "ok", "ok": True,
+                           "message": "已发送一次对话：%s" % detail})
+        else:
+            result.update({"result": "failed", "ok": False,
+                           "message": "对话失败：%s" % detail})
+
+        # 复查：后端可能有秒级延迟；未即时更新不算失败，卡片会如实提示。
+        ok2, cells2 = fetch_growth_heatmap(token)
+        if ok2:
+            cell2 = heatmap_cell(cells2, today)
+            score2 = cell2.get("score") if cell2 else None
+            result["today_score_after"] = score2
+            result["recorded"] = bool(score2 and score2 > 0)
+            if not result["recorded"]:
+                result["message"] += "；活跃地图尚未更新（可能延迟，请稍后查看）"
+
+    # 连登天数 / 补登卡（展示用，失败静默降级）
+    sok, sdata = fetch_growth_streak(token)
+    if sok:
+        st = sdata.get("streak") or {}
+        result["streak_days"] = st.get("days")
+        result["next_tier"] = st.get("next_tier")
+        result["makeup_cards"] = (sdata.get("makeup_cards") or {}).get("balance")
+    return result
+
+
+# ============================================================================
 # 飞书推送：签到结果与猫猫状态分开展示
 # ============================================================================
 
@@ -494,6 +675,7 @@ def build_card(report):
     """构造飞书交互卡片：签到区块与猫猫区块用分割线明确隔开。"""
     ci = report["checkin"]
     tv = report["travel"]
+    ch = report.get("chat") or {}
 
     ci_icon = {"ok": "✅", "skipped": "☑️", "failed": "❌"}.get(ci["result"], "❓")
     ci_text = {
@@ -543,6 +725,30 @@ def build_card(report):
         else:
             lines_ci.append("· 令牌有效期：%.0f 天（每次运行自动续期）" % days)
 
+    # 每日对话 / 活跃地图（独立区块，失败不影响签到结论）
+    ch_icon = {"ok": "✅", "skipped": "☑️", "failed": "❌"}.get(ch.get("result"), "❓")
+    ch_title = {
+        "ok": "已发送一次对话",
+        "skipped": "今日已记录，跳过",
+        "failed": "对话未完成",
+    }.get(ch.get("result"), "未执行")
+    lines_ch = ["**%s 💬 每日对话 · 活跃地图（%s）**" % (ch_icon, ch_title),
+                "· 明细：%s" % ch.get("message", "未执行")]
+    if ch.get("today"):
+        lines_ch.append("· 判定日期：%s（北京时间）" % ch["today"])
+    if ch.get("today_score_after") is not None:
+        lines_ch.append("· 今日活跃分：%s" % ch["today_score_after"])
+    elif ch.get("today_score") is not None:
+        lines_ch.append("· 今日活跃分：%s" % ch["today_score"])
+    if ch.get("streak_days") is not None:
+        tier = {"7d": "7 天", "14d": "14 天", "28d": "28 天"}.get(
+            ch.get("next_tier"), ch.get("next_tier") or "已满级")
+        lines_ch.append("· 连续登录：%s 天（下一档 %s）" % (ch["streak_days"], tier))
+    if ch.get("makeup_cards") is not None:
+        lines_ch.append("· 补登卡：%s 张" % ch["makeup_cards"])
+    if ch.get("result") == "failed":
+        lines_ch.append("· ⚠️ 对话失败不影响签到结论，请检查令牌额度")
+
     if tv.get("available"):
         tv_title = "🐱 猫猫旅行（%s）" % (tv.get("state_text") or "状态未知")
         lines_tv = ["**%s**" % tv_title]
@@ -565,7 +771,7 @@ def build_card(report):
 
     color = "green" if report["overall_ok"] else "red"
     title = "Buddy 加油站 · %s" % (
-        "每日签到 + 派猫猫" if report["overall_ok"] else "签到失败")
+        "签到 + 对话 + 派猫猫" if report["overall_ok"] else "签到失败")
 
     return {
         "msg_type": "interactive",
@@ -578,6 +784,9 @@ def build_card(report):
             "elements": [
                 {"tag": "div",
                  "text": {"tag": "lark_md", "content": "\n".join(lines_ci)}},
+                {"tag": "hr"},
+                {"tag": "div",
+                 "text": {"tag": "lark_md", "content": "\n".join(lines_ch)}},
                 {"tag": "hr"},
                 {"tag": "div",
                  "text": {"tag": "lark_md", "content": "\n".join(lines_tv)}},
@@ -639,6 +848,7 @@ def main():
         "started_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "token_source": None,
         "checkin": {"result": "failed", "message": "未执行"},
+        "chat": {"result": "failed", "message": "未执行"},
         "travel": {"available": False, "steps": []},
     }
 
@@ -683,7 +893,17 @@ def main():
     # 账户总积分（与客户端显示一致）。失败静默降级，不影响签到结论。
     report["checkin"]["account_credits"] = fetch_account_credits(token)
 
-    # ---- 2. 派猫猫旅行（失败隔离，绝不影响签到结论）----
+    # ---- 2. 每日对话（失败隔离，绝不影响签到结论）----
+    try:
+        report["chat"] = run_daily_chat(token)
+        print("[对话] %s —— %s" % (
+            report["chat"].get("result"), report["chat"].get("message")))
+    except Exception as e:  # 兜底：对话模块任何异常都不上抛
+        report["chat"] = {"available": False, "result": "failed",
+                          "message": "对话模块异常：%s" % str(e)[:120]}
+        print("[对话] 异常（已隔离，不影响签到）：%s" % str(e)[:120])
+
+    # ---- 3. 派猫猫旅行（失败隔离，绝不影响签到结论）----
     try:
         report["travel"] = run_travel(token)
         for s in report["travel"].get("steps", []):
@@ -696,10 +916,10 @@ def main():
                             "error": str(e)[:120]}
         print("[旅行] 异常（已隔离，不影响签到）：%s" % str(e)[:120])
 
-    # ---- 3. 整体结论：只看签到 ----
+    # ---- 4. 整体结论：只看签到 ----
     report["overall_ok"] = report["checkin"]["result"] in ("ok", "skipped")
 
-    # ---- 4. 推送飞书 ----
+    # ---- 5. 推送飞书 ----
     report["finished_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
     pstatus, pdetail = push_feishu(report)
     report["push"] = {"status": pstatus, "detail": pdetail}
@@ -713,9 +933,10 @@ def main():
 
 def _emit(report, code):
     print("\n" + "=" * 60)
-    print("整体结论：%s（签到=%s，猫猫=%s）"
+    print("整体结论：%s（签到=%s，对话=%s，猫猫=%s）"
           % ("成功" if report.get("overall_ok") else "失败",
              report["checkin"]["result"],
+             report.get("chat", {}).get("result", "未执行"),
              "成功" if report["travel"].get("ok") else "部分失败/跳过"))
     print("=" * 60)
     # 机器可读结果（供 Actions 后续步骤/工件使用），不含任何令牌明文

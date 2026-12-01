@@ -297,3 +297,93 @@ message: 缺少凭据：请注入 WB_REFRESH_TOKEN（推荐）或 WB_ACCESS_TOKE
 ```
 
 → 配置问题与业务失败用不同退出码（2 vs 1）区分，便于告警定级。
+
+---
+
+## 8. 每日对话 / 活跃地图（2026-12-01 新增实测）
+
+> 截图条件「完成一次对话才能被记录」对应的是**成长计划 → 活跃地图**，
+> 与第 2 节的「加油站签到」不是同一套数据：前者看 `activity/growth/heatmap`，
+> 后者看 `billing/meter/checkin-activity-status`。两者互不替代。
+
+### 8.1 活跃地图与连续登录（只读）
+
+```
+GET https://www.codebuddy.cn/activity/growth/heatmap
+GET https://www.codebuddy.cn/activity/growth/streak
+Authorization: Bearer <accessToken>
+```
+
+实测返回（节选，脱敏）：
+
+```json
+{
+  "code": 0,
+  "msg": "OK",
+  "data": {
+    "cells": [
+      { "date": "2026-11-30", "score": 50, "has_new_buddy": false },
+      { "date": "2026-12-01", "score": 6,  "has_new_buddy": false }
+    ]
+  }
+}
+```
+
+```json
+{
+  "code": 0,
+  "msg": "OK",
+  "data": {
+    "streak": { "days": 1, "next_tier": "7d", "next_tier_remaining": 6,
+                "makeup_dates": [] },
+    "makeup_cards": { "balance": 0, "max": 4 },
+    "redemption_status": {
+      "tier_7d_status": "locked", "tier_14d_status": "locked",
+      "tier_28d_status": "locked", "remaining_days": 1
+    }
+  }
+}
+```
+
+**判定规则**：`cells` 中 `date == 北京时间今天` 且 `score > 0` → 视为当天已记录，
+跳过对话写请求。GitHub runner 是 UTC，必须用 `Asia/Shanghai` 算日期，
+否则北京时间 00:00–08:00 会判成前一天。
+
+### 8.2 对话接口（写，最小请求）
+
+```
+POST https://copilot.tencent.com/v2/chat/completions
+Authorization: Bearer <accessToken>
+X-Domain: copilot.tencent.com
+User-Agent: WorkBuddy/5.11.3
+X-Client-Version: 5.11.3
+X-Client-Platform: workbuddy
+Content-Type: application/json
+Accept: text/event-stream
+
+{
+  "model": "auto",
+  "messages": [{"role": "user", "content": "你好，请简短回复一句。"}],
+  "stream": true,
+  "max_tokens": 16
+}
+```
+
+实测结论：
+
+| 变体 | 结果 |
+|---|---|
+| `stream: false` | ❌ HTTP 400 `code=11101` Non-stream chat request is currently not supported |
+| 缺 UA / 版本头 | ❌ HTTP 400 `code=12403` check ua, get coding copilot version error |
+| `stream: true` + 上述完整头 | ✅ HTTP 200 SSE，收到 `data: {"id":"cmb-...","choices":[...],"usage":{...}}` |
+
+> 实测 `v3/config` 中默认模型为 `auto`（`isDefault: true`），可用模型含 `hy3`、
+> `glm-5.1`、`kimi-k2.6` 等；选 `auto` + `max_tokens=16` 即可完成一次极低成本对话。
+> 对话只发一次，不做多轮，也不读取/保存聊天内容，仅判断是否收到有效 `choices` chunk。
+
+### 8.3 幂等与隔离
+
+- 每天 4 个 cron 窗口共享同一份 `heatmap`：首个窗口若完成对话，后续窗口读数
+  `score > 0` 直接跳过，不会重复聊天。
+- 对话失败被收敛到 `report.chat`，不抛异常、不改变退出码；飞书卡片单独提示。
+- 脚本不触碰「兑换奖励」「补登卡」「抽奖」等写接口，连登档位奖励仍需手动兑换。
