@@ -360,6 +360,20 @@ X-Client-Version: 5.11.3
 X-Client-Platform: workbuddy
 Content-Type: application/json
 Accept: text/event-stream
+x-requested-with: XMLHttpRequest
+X-Conversation-ID: <uuid>
+X-Conversation-Request-ID: <uuid>
+X-Conversation-Message-ID: <uuid>
+X-Request-ID: <uuid>
+acp-connection-id: <uuid>
+X-Agent-Intent: craft
+X-Agent-Purpose: conversation
+x-codebuddy-request: 1
+X-IDE-Type: WorkBuddy
+X-IDE-Name: WorkBuddy
+X-IDE-Version: 5.11.3
+X-Private-Data: true
+X-Product: SaaS
 
 {
   "model": "auto",
@@ -375,7 +389,15 @@ Accept: text/event-stream
 |---|---|
 | `stream: false` | ❌ HTTP 400 `code=11101` Non-stream chat request is currently not supported |
 | 缺 UA / 版本头 | ❌ HTTP 400 `code=12403` check ua, get coding copilot version error |
-| `stream: true` + 上述完整头 | ✅ HTTP 200 SSE，收到 `data: {"id":"cmb-...","choices":[...],"usage":{...}}` |
+| `stream: true` + 基础头 | ✅ HTTP 200 SSE，但**不保证被活跃地图记录** |
+| `stream: true` + 上述完整会话头 | ✅ HTTP 200 SSE，收到 `data: {"id":"cmb-...","choices":[...],"usage":{...}}` |
+
+**2026-12-02 修正**：最早只带 `Authorization / UA / X-Domain` 的「裸 completion」
+虽然能收到有效响应，但当天 GitHub Actions 成功运行后活跃地图并未记录（用户确认
+是随后手动聊天才点亮）。对照 WorkBuddy 客户端 `app.asar` 中
+`VlmUpstream.send()` → `applyGatewayHeaders()` 的实现，真实请求必须携带上表
+`X-Conversation-*` / `X-Agent-Purpose: conversation` 等会话头，服务端才会把它
+算作「一次对话」。脚本 `chat_once()` 已按此补齐。
 
 > 实测 `v3/config` 中默认模型为 `auto`（`isDefault: true`），可用模型含 `hy3`、
 > `glm-5.1`、`kimi-k2.6` 等；选 `auto` + `max_tokens=16` 即可完成一次极低成本对话。

@@ -48,6 +48,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 
 # ============================================================================
 # 接口常量 —— 全部经真实请求核对（docs/API-EVIDENCE.md 存证）
@@ -537,6 +538,8 @@ def chat_once(token):
     实测要点：
       · stream=false 会被拒：code 11101 Non-stream chat request is not supported；
       · 缺少 UA/版本头会被拒：code 12403 check ua ...；
+      · 必须携带 WorkBuddy 客户端的会话头（X-Conversation-ID 等），
+        否则服务端不把裸 completion 请求算作「一次对话」，活跃地图不会记录；
       · 使用默认模型 auto + max_tokens=16，一次请求只消耗极少 token，
         只要收到带 choices 的有效 chunk 即视为一次成功对话。
     """
@@ -546,15 +549,35 @@ def chat_once(token):
         "stream": True,
         "max_tokens": 16,
     }
+    # 服务端只有看到这一整套「客户端会话头」才会把请求算作一次对话并写入活跃地图。
+    # 裸调 completion 接口虽能收到回复，但不会被记录（2026-12-02 实测确认）。
+    request_id = str(uuid.uuid4())
+    headers = {
+        "Authorization": "Bearer %s" % token,
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream",
+        "User-Agent": CHAT_UA,
+        "X-Client-Version": CHAT_CLIENT_VERSION,
+        "X-Client-Platform": "workbuddy",
+        "X-Domain": "copilot.tencent.com",
+        "x-requested-with": "XMLHttpRequest",
+        "X-Conversation-ID": str(uuid.uuid4()),
+        "X-Conversation-Request-ID": request_id,
+        "X-Conversation-Message-ID": str(uuid.uuid4()),
+        "X-Request-ID": str(uuid.uuid4()),
+        "acp-connection-id": str(uuid.uuid4()),
+        "X-Agent-Intent": "craft",
+        "X-Agent-Purpose": "conversation",
+        "x-codebuddy-request": "1",
+        "X-IDE-Type": "WorkBuddy",
+        "X-IDE-Name": "WorkBuddy",
+        "X-IDE-Version": CHAT_CLIENT_VERSION,
+        "X-Private-Data": "true",
+        "X-Product": "SaaS",
+    }
     req = urllib.request.Request(
-        CHAT_URL, data=json.dumps(payload).encode("utf-8"), method="POST")
-    req.add_header("Authorization", "Bearer %s" % token)
-    req.add_header("Content-Type", "application/json")
-    req.add_header("Accept", "text/event-stream")
-    req.add_header("User-Agent", CHAT_UA)
-    req.add_header("X-Client-Version", CHAT_CLIENT_VERSION)
-    req.add_header("X-Client-Platform", "workbuddy")
-    req.add_header("X-Domain", "copilot.tencent.com")
+        CHAT_URL, data=json.dumps(payload).encode("utf-8"),
+        headers=headers, method="POST")
 
     saw_chunk = False
     lines = 0
