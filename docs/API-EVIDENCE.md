@@ -409,3 +409,20 @@ X-Product: SaaS
   `score > 0` 直接跳过，不会重复聊天。
 - 对话失败被收敛到 `report.chat`，不抛异常、不改变退出码；飞书卡片单独提示。
 - 脚本不触碰「兑换奖励」「补登卡」「抽奖」等写接口，连登档位奖励仍需手动兑换。
+
+---
+
+## 9. 令牌吊销与进程内存提取（2026-12-23 实测）
+
+| 现象 | 证据 |
+|---|---|
+| 服务端吊销 refresh token | `POST https://copilot.tencent.com/v2/plugin/auth/token/refresh` → `HTTP 401 {"code":12153,"msg":"12153:refresh token failed:idsvc token: invalid_grant: refresh token revoked (http 401)"}` |
+| 吊销周期 | 12/11 修复 → 12/20 失败；12/23 修复 → 本机 12/14 登录态同日失效，约 8～9 天；远短于 JWT `exp - iat = 30 天` |
+| 登录态文件滞后 | 用户重新登录后 `workbuddy-desktop.info` 仍停在 12/14 11:53，导出旧令牌刷新同样 `revoked` |
+| 内存中有新令牌 | 扫描 `WorkBuddy-app.exe` 可读内存，提取 `exp - iat >= 29 天` 且 `iss` 含 `copilot` 的 JWT，找到 12/22 16:31 签发的新令牌；刷新验证 `HTTP 200`，写回 Secret 后 run #261 success |
+| Windows 进程名 | 客户端进程实际名为 `WorkBuddy-app.exe`（非 `workbuddy.exe`），解密登录态需 `WORKBUDDY_PROCESS_NAMES="WorkBuddy-app.exe"` |
+| 一键修复脚本 | `scripts/repair_token.py` 于 2026-12-23 实测：文件旧令牌验证失败 → 内存新令牌验证 HTTP 200 → SealedBox 加密写回 `WB_REFRESH_TOKEN`（Secret updated_at 更新） |
+
+> GitHub Secret 写回走官方 REST：
+> `GET /repos/{owner}/{repo}/actions/secrets/public-key` + libsodium `SealedBox` 加密 +
+> `PUT /repos/{owner}/{repo}/actions/secrets/{name}`；不依赖 `gh` CLI。

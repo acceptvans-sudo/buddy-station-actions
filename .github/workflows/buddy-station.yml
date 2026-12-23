@@ -162,6 +162,14 @@ jobs:
           case "$code" in
             0) echo "✅ 签到成功（猫猫部分结果见上方日志与飞书卡片）" ;;
             1) echo "::error::❌ 签到失败，请检查令牌是否过期或接口状态"; exit 1 ;;
-            2) echo "::error::❌ 凭据缺失或刷新失败，请在本机重新运行 export_credentials.py"; exit 1 ;;
+            2) echo "::error::❌ 凭据缺失或刷新失败，请在本机运行 scripts/repair_token.py 一键修复"; exit 1 ;;
             *) echo "::error::未知退出码 $code"; exit 1 ;;
           esac
+
+      - name: 失败告警（飞书）
+        if: failure()
+        env:
+          ALERT_EXIT_CODE: ${{ steps.run.outputs.exit_code }}
+        run: |
+          PY="${PYTHON_BIN:-python3}"
+          "$PY" scripts/alert_feishu.py

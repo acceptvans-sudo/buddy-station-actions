@@ -215,7 +215,7 @@ def acquire_access_token():
     if not refresh_token and not fallback_token:
         raise RuntimeError(
             "缺少凭据：请注入 WB_REFRESH_TOKEN（推荐）或 WB_ACCESS_TOKEN。"
-            "在本机运行 scripts/export_credentials.py 可一键导出并写入 GitHub Secret。")
+            "在本机运行 scripts/repair_token.py 可一键导出并写入 GitHub Secret。")
 
     if refresh_token:
         status, body = http_json(
@@ -265,8 +265,8 @@ def acquire_access_token():
                 hint = ("；这通常是网络层问题：GitHub 机房到 copilot.tencent.com 的网络受阻，"
                         "或该域名被 DNS/防火墙拦截。令牌本身无误时也会出现此码")
         raise RuntimeError(
-            "长效令牌刷新失败：%s%s。请在本机重新运行 "
-            "scripts/export_credentials.py 更新 GitHub Secret。" % (detail, hint))
+            "长效令牌刷新失败：%s%s。请在本机重新登录 WorkBuddy 后运行 "
+            "scripts/repair_token.py 一键修复并写回 GitHub Secret。" % (detail, hint))
 
     return fallback_token, "WB_ACCESS_TOKEN 直注"
 
@@ -744,7 +744,7 @@ def build_card(report):
     if rt_days:
         days = rt_days / 86400.0
         if days < 7:
-            lines_ci.append("· ⚠️ 长效令牌剩余约 %.0f 天，请在本机重跑 export_credentials.py 续期" % days)
+            lines_ci.append("· ⚠️ 长效令牌剩余约 %.0f 天，请在本机重跑 repair_token.py 续期" % days)
         else:
             lines_ci.append("· 令牌有效期：%.0f 天（每次运行自动续期）" % days)
 

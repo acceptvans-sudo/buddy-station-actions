@@ -33,7 +33,9 @@
 | 当天已派过则跳过 | 派遣前查 `daily_limit_reached`，为真则不发写请求 |
 | 签到 / 对话 / 猫猫分开展示 | 飞书卡片用 `hr` 分割为三个独立区块 |
 | **对话、猫猫失败都不影响签到结论** | 异常全部收敛在各自结果内；退出码只看签到 |
-| 云端无登录态 → 本机导出 token | `export_credentials.py` 注入 Secret |
+| 云端无登录态 → 本机导出 token | `export_credentials.py` / `repair_token.py` 注入 Secret |
+| **令牌被吊销时一键修复** | `repair_token.py`：登录态文件 + 客户端进程内存双路取令牌 → 验证 → 写回 Secret → 触发验证 |
+| **云端失败自动告警** | workflow `if: failure()` → `alert_feishu.py` 脱敏推送红色告警卡片 |
 | token 明文不入库、不进日志 | 仅存 Secret；输出只显示脱敏指纹 |
 | 解释器路径不硬编码 | `command -v python3` 动态获取 |
 | 接口名以实测为准 | 见 [`docs/API-EVIDENCE.md`](docs/API-EVIDENCE.md) |
@@ -45,7 +47,9 @@ buddy-station-actions/
 ├── .github/workflows/buddy-station.yml   # 每日定时任务
 ├── scripts/
 │   ├── buddy_station.py                  # 云端主脚本（纯标准库）
-│   ├── export_credentials.py             # 本机凭据导出器
+│   ├── export_credentials.py             # 本机凭据导出器（gh CLI 路径）
+│   ├── repair_token.py                   # 本机一键修复令牌（含进程内存提取，推荐）
+│   ├── alert_feishu.py                   # 云端失败告警（飞书卡片，脱敏）
 │   ├── probe_readonly.py                 # 只读接口探针（核对接口用）
 │   ├── probe_refresh.py                  # 刷新链路探针
 │   ├── probe_rotation.py                 # 令牌轮换行为探针
@@ -139,7 +143,7 @@ Secret 里那个旧令牌到期后整条链路就会断（本仓库原配置即 
 - → **Add secret**
 
 > ⚠️ 权限只给到「这一个仓库的 Secret」，动不了代码、动不了其他仓库。
-> 不配置也能正常运行，只是令牌到期后需在本机重跑一次 `export_credentials.py`。
+> 不配置也能正常运行，只是令牌到期后需在本机重跑一次 `repair_token.py`。
 
 ### 6. 手动触发验证
 
@@ -259,12 +263,47 @@ python scripts/buddy_station.py
 
 ---
 
+## 令牌被吊销时的一键修复（推荐日常维护方式）
+
+**背景**：即使配了 `GH_PAT` 自动回写，服务端仍会对令牌链做实际吊销，实测约 **8～9 天**
+出现一次 `HTTP 401 code=12153 refresh token revoked`。更麻烦的是：本机客户端重新
+登录后，新令牌有时**只驻留在 `WorkBuddy-app.exe` 进程内存里**，并未写回
+`workbuddy-desktop.info`，此时单跑 `export_credentials.py` 拿到的是已吊销的旧令牌。
+
+`repair_token.py` 把整个过程合成一步：
+
+1. 同时从**登录态文件**与**客户端进程内存**收集候选长效令牌，按签发时间从新到旧排序；
+2. 逐个调用官方刷新端点验证，取服务端轮换后的新令牌；
+3. 用 GitHub API + libsodium sealed box 写回 `WB_REFRESH_TOKEN`（无需 gh CLI）；
+4. 默认自动触发一次 workflow 等待验证结果。
+
+```bash
+# 只探测与验证，不写回（最安全）
+python scripts/repair_token.py --check
+
+# 一键修复 + 触发验证（Windows 客户端需处于登录状态）
+python scripts/repair_token.py
+
+# 只写回，不触发 workflow
+python scripts/repair_token.py --no-dispatch
+```
+
+若所有候选令牌都失效，先在 WorkBuddy 客户端**退出登录再重新登录一次**，然后重跑上面命令。
+写回 Secret 需要 GitHub 写权限：优先用环境变量 `GH_TOKEN` / `GH_PAT`，其次 `git credential`，
+最后 `gh auth token`；首次使用需安装加密库：`python -m pip install pynacl`。
+
+**失败不会静默**：workflow 失败时会自动通过 `alert_feishu.py` 推送红色飞书告警卡片，
+附脱敏后的失败摘要与修复指引。
+
+---
+
 ## 常见问题
 
 | 现象 | 原因与处理 |
 |---|---|
-| 退出码 2「缺少凭据」 | Secret 未配置。在本机重跑 `export_credentials.py --repo <owner>/<repo>` |
-| 退出码 1（签到失败） | 令牌可能过期。已配 `GH_PAT` 的会自动续期；未配则重新导出并覆盖 Secret |
+| 退出码 2「缺少凭据 / 刷新失败」 | 令牌未配置或已被吊销。本机执行 `python scripts/repair_token.py` 一键修复；若仍失败，先在客户端退出并重新登录 |
+| 飞书收到「失败告警」卡片 | 云端任务失败，卡片已附脱敏摘要与修复步骤；按提示运行 `repair_token.py` |
+| 退出码 1（签到失败） | 令牌可能过期。已配 `GH_PAT` 的会自动续期；未配则运行 `repair_token.py` |
 | 定时任务没触发 | GitHub 仓库 60 天无活动会自动**禁用**定时任务，需手动去 Actions 页启用一次 |
 | 对话区块显示「对话未完成」 | 多为 Copilot 对话接口临时限流或令牌额度不足；**不影响签到结论**，下一窗口会重试 |
 | 猫猫区块显示「状态查询失败」 | 旅行域服务异常或令牌跨域失效；**不影响签到结论**，任务仍为绿色 |
@@ -302,13 +341,15 @@ python scripts/buddy_station.py
 
 ## 现在的运行形态
 
-**完全脱离本机**：不需要开电脑、不需要开 WorkBuddy 客户端、不需要定期换令牌。
+**日常完全脱离本机**：不需要开电脑、不需要开 WorkBuddy 客户端。
 
 | 环节 | 由谁执行 |
 |---|---|
 | 定时触发 | GitHub 云端 runner（每天 4 个窗口） |
 | 签到 + 每日对话 + 派猫 | 云端 runner，纯标准库脚本 |
-| 令牌续期 | 云端 runner 自动回写 Secret（`GH_PAT`） |
+| 令牌轮换续期 | 云端 runner 自动回写 Secret（`GH_PAT`） |
+| 令牌被服务端吊销（约 8～9 天一次） | 本机重新登录客户端 + 运行 `scripts/repair_token.py` 一键修复 |
+| 失败通知 | 飞书 Webhook 自动推送红色告警卡片（脱敏） |
 | 结果通知 | 飞书 Webhook 直连 |
 
 唯一硬约束：**仓库连续 60 天无活动，GitHub 会自动禁用定时任务**（去 Actions 页点一次
