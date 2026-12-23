@@ -345,9 +345,17 @@ def write_secret(repo, name, value, gh_token):
     print("✅ 已写回 Secret %s（updated_at=%s）" % (name, meta.get("updated_at")))
 
 
+def _latest_run_id(h, base, event_filter=""):
+    u = base + "/runs?per_page=10" + event_filter
+    b = json.loads(urllib.request.urlopen(
+        urllib.request.Request(u, headers=h), timeout=20).read().decode())
+    return max((r.get("id", 0) for r in (b.get("workflow_runs") or [])), default=0)
+
+
 def dispatch_and_wait(repo, gh_token, timeout=240):
     h = api_headers(gh_token)
     base = "https://api.github.com/repos/%s/actions" % repo
+    baseline = _latest_run_id(h, base)
     req = urllib.request.Request(
         base + "/workflows/buddy-station.yml/dispatches",
         data=json.dumps({"ref": "main"}).encode(), method="POST",
@@ -356,12 +364,13 @@ def dispatch_and_wait(repo, gh_token, timeout=240):
         print("已触发 workflow 验证（HTTP %s）" % resp.status)
     deadline = time.time() + timeout
     while time.time() < deadline:
-        u = base + "/runs?per_page=2&event=workflow_dispatch"
+        # 只认 id 大于触发前的新 run，避免误读上一次手动运行的结果
+        u = base + "/runs?per_page=10&event=workflow_dispatch"
         b = json.loads(urllib.request.urlopen(
             urllib.request.Request(u, headers=h), timeout=20).read().decode())
-        runs = b.get("workflow_runs") or []
-        if runs:
-            r = runs[0]
+        fresh = [r for r in (b.get("workflow_runs") or []) if r.get("id", 0) > baseline]
+        if fresh:
+            r = fresh[0]
             if r["status"] == "completed":
                 print("验证 run #%s：%s" % (r["run_number"], r["conclusion"]))
                 print("  https://github.com/%s/actions/runs/%s" % (repo, r["id"]))
